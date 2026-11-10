@@ -614,6 +614,10 @@
     pc.ontrack = (e) => {
       if (e.track.kind === 'video') { onVideoTrack(id, p, e); return; }
       const stream = e.streams[0] || new MediaStream([e.track]);
+      // Voice only: audio that arrives with a screenshare (same stream as video, or a 2nd audio track) is never played.
+      if (stream.getVideoTracks().length) return;
+      if (p.micTrackId && p.micTrackId !== e.track.id) return;
+      p.micTrackId = e.track.id;
       if (!p.audio) {
         p.audio = document.createElement('audio');
         p.audio.autoplay = true;
@@ -795,13 +799,16 @@
     try {
       stream = await gdm({
         video: { frameRate: { ideal: SHARE_MAX_FPS, max: SHARE_MAX_FPS }, width: { ideal: SHARE_MAX_WIDTH, max: SHARE_MAX_WIDTH }, height: { ideal: SHARE_MAX_HEIGHT, max: SHARE_MAX_HEIGHT } },
-        audio: false
+        audio: false,
+        systemAudio: 'exclude',
+        suppressLocalAudioPlayback: true
       });
     } catch (err) {
       if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) return;   // cancelled the picker
-      try { stream = await gdm({ video: true, audio: false }); } catch (_) { return; }
+      try { stream = await gdm({ video: true, audio: false, systemAudio: 'exclude' }); } catch (_) { return; }
     }
     if (!localStream) { stream.getTracks().forEach(t => t.stop()); return; }   // left the call meanwhile
+    stream.getAudioTracks().forEach(t => { try { stream.removeTrack(t); } catch (_) {} t.stop(); });   // screenshare is video only
     try { stream.getVideoTracks()[0].contentHint = 'motion'; } catch (_) {}   // favour smooth 60fps over sharpness
     shareStream = stream;
     sharers.add('me');
@@ -826,13 +833,14 @@
   function onVideoTrack(id, p, e) {
     try { e.receiver.playoutDelayHint = 0; } catch (_) {}      // show frames as soon as they arrive
     try { e.receiver.jitterBufferTarget = 40; } catch (_) {}   // small buffer = low latency (ms)
-    p.video = e.streams[0] || new MediaStream([e.track]);
+    p.video = new MediaStream([e.track]);   // video only, so a screenshare can never make sound
     if (watching === id) showScreen(id);
   }
   function showScreen(id) {
     const p = peers.get(id);
     if (!p || !p.video || watching !== id) return;
     if (screenVideo.srcObject !== p.video) screenVideo.srcObject = p.video;
+    screenVideo.muted = true; screenVideo.volume = 0;
     screenVideo.play().catch(() => {});
   }
   // Make the rectangle exactly the stream's shape, as big as fits (with the margin) above the buttons.
