@@ -186,6 +186,15 @@
   #musicPanel .vol-row { padding: 2px 0 6px; }
   .music-cap { display: flex; justify-content: space-between; font-size: 12px; line-height: 16px; color: #777; padding-bottom: 4px; }
 
+  /* Screenshare volume (0-200%): only shown while you are watching someone's screen */
+  #sharePanel {
+    display: none; width: 156px; padding: 0;
+    font-family: "Lilita One", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+    -webkit-user-select: none; user-select: none;
+  }
+  #sharePanel.show { display: block; }
+  #sharePanel .vol-row { padding: 2px 0 6px; }
+
   /* Spotify logo (bottom left) + tiny song picker */
   #spotifyBtn {
     position: fixed; left: 8px; bottom: calc(8px + env(safe-area-inset-bottom, 0px));
@@ -295,6 +304,12 @@
     </div></div>
   </div>
   <button id="callBtn">Join Voice Chat</button>
+  <div id="sharePanel" role="group" aria-label="Screenshare volume">
+    <div class="music-cap"><span>Screenshare volume</span><span id="sharePct">100%</span></div>
+    <div class="vol-row" id="shareRow"><div class="vol-wrap">
+      <input id="shareSlider" class="vol-slider" type="range" min="0" max="200" step="1" value="100" aria-label="Screenshare volume (0 to 200 percent)">
+    </div></div>
+  </div>
   <div id="volPanel" role="group" aria-label="Volume">
     <div class="vol-row"><div class="vol-wrap">
       <input id="volSlider" class="vol-slider" type="range" min="0" max="200" step="1" value="100" aria-label="Volume of everyone else">
@@ -476,18 +491,45 @@
     if (!p || !p.gain || !audioCtx) return;
     p.gain.gain.setTargetAtTime(deafened ? 0 : masterVol / 100, audioCtx.currentTime, 0.015);
   }
+  /* ---------- screenshare volume (0-200%, only affects the screenshare's sound, only while you watch) ---------- */
+  const sharePanel = document.getElementById('sharePanel');
+  const shareRow = document.getElementById('shareRow');
+  const shareSlider = document.getElementById('shareSlider');
+  const sharePct = document.getElementById('sharePct');
+  let shareVol = 100;   // percent
+  function paintShareVolume() {
+    shareRow.style.setProperty('--p', shareVol / (+shareSlider.max));
+    sharePct.textContent = shareVol + '%';
+    shareSlider.setAttribute('aria-valuetext', shareVol + '%');
+  }
+  function applyShareVolume(id) {
+    const p = peers.get(id);
+    if (!p || !p.shareGain || !audioCtx) return;
+    p.shareGain.gain.setTargetAtTime(deafened ? 0 : shareVol / 100, audioCtx.currentTime, 0.015);
+  }
+  shareSlider.addEventListener('input', () => {
+    shareVol = +shareSlider.value;
+    paintShareVolume();
+    peers.forEach((p, id) => applyShareVolume(id));
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  });
+  paintShareVolume();
+
   function applyDeafen() {
     deafIcon.src = deafened ? HP_OFF : HP_ON;
     deafBtn.setAttribute('aria-pressed', String(deafened));
     song.muted = deafened;
     if (window.setSoundsMuted) window.setSoundsMuted(deafened);
     deafBtn.setAttribute('aria-label', deafened ? 'Undeafen' : 'Deafen');
-    peers.forEach((p, id) => applyVolume(id));
+    peers.forEach((p, id) => { applyVolume(id); applyShareVolume(id); });
   }
   function resetVolume() {
     masterVol = 100;
     volSlider.value = 100;
     paintVolume();
+    shareVol = 100;
+    shareSlider.value = 100;
+    paintShareVolume();
   }
 
   (function wireVolumeSlider() {
@@ -579,6 +621,8 @@
   let shareStream = null;     // my screen capture while I'm sharing
   const sharers = new Set();  // 'me' and/or peer ids: anyone can share at the same time
   let watching = null;        // peer id whose screen I'm looking at (null = normal view)
+  const shareOut = new MediaStream();   // fixed stream id that tags my screenshare video + sound, so viewers can tell it apart from my voice
+  const shareSids = new Map();          // peer id -> the stream id their screenshare uses
 
   function send(payload) {
     if (channel) channel.send({ type: 'broadcast', event: 'signal', payload: { ...payload, from: myId } });
@@ -602,7 +646,8 @@
     let p = peers.get(id);
     if (p) return p;
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-    p = { pc, audio: null, src: null, gain: null, pending: [], metered: false };
+    p = { pc, audio: null, src: null, gain: null, pending: [], metered: false,
+          shareEl: null, shareSrc: null, shareGain: null };
     peers.set(id, p);
     aloneSince = 0;
 
@@ -614,8 +659,8 @@
     pc.ontrack = (e) => {
       if (e.track.kind === 'video') { onVideoTrack(id, p, e); return; }
       const stream = e.streams[0] || new MediaStream([e.track]);
-      // Voice only: audio that arrives with a screenshare (same stream as video, or a 2nd audio track) is never played.
-      if (stream.getVideoTracks().length) return;
+      // Audio that belongs to a screenshare (tagged stream id, or same stream as the video) goes to the screenshare player, not the voice player.
+      if (stream.getVideoTracks().length || (shareSids.has(id) && stream.id === shareSids.get(id))) { onShareAudio(id, p, e, stream); return; }
       if (p.micTrackId && p.micTrackId !== e.track.id) return;
       p.micTrackId = e.track.id;
       if (!p.audio) {
@@ -665,6 +710,9 @@
     try { p.pc.close(); } catch (e) {}
     try { if (p.src) p.src.disconnect(); if (p.gain) p.gain.disconnect(); } catch (_) {}
     if (p.audio) { p.audio.srcObject = null; p.audio.remove(); }
+    try { if (p.shareSrc) p.shareSrc.disconnect(); if (p.shareGain) p.shareGain.disconnect(); } catch (_) {}
+    if (p.shareEl) { p.shareEl.srcObject = null; p.shareEl.remove(); }
+    shareSids.delete(id);
     clearInterval(meters.get(id)); meters.delete(id);
     if (sharers.delete(id)) { if (watching === id) hideScreen(); applySharingRing(); updateShareUI(); }
     removeParticipant(id);
@@ -688,12 +736,12 @@
         const offer = await p.pc.createOffer();
         await p.pc.setLocalDescription(offer);
         send({ offer, to: from });
-        if (shareStream) send({ share: true, to: from });   // tell the newcomer I'm sharing (red ring)
+        if (shareStream) send({ share: true, sid: shareOut.id, to: from });   // tell the newcomer I'm sharing (red ring)
       } else if (payload.leave) {
         removePeer(from);
       } else if (payload.share !== undefined) {
         // someone started / stopped sharing their screen
-        if (payload.share) sharers.add(from);
+        if (payload.share) { sharers.add(from); if (payload.sid) shareSids.set(from, payload.sid); }
         else { sharers.delete(from); if (watching === from) hideScreen(); }
         applySharingRing();
         updateShareUI();
@@ -702,7 +750,10 @@
         const p = peers.get(from);
         if (!p) return;
         if (payload.watch) { if (shareStream) attachShare(p, from); }
-        else if (p.videoTx) p.videoTx.sender.replaceTrack(null).catch(() => {});
+        else {
+          if (p.videoTx) p.videoTx.sender.replaceTrack(null).catch(() => {});
+          if (p.shareAudioTx) p.shareAudioTx.sender.replaceTrack(null).catch(() => {});
+        }
       } else if (payload.offer) {
         const p = getPeer(from);
         // Both offered at once: lower id ignores the other's offer, higher id yields.
@@ -740,19 +791,47 @@
   function attachShare(p, id) {
     const track = shareStream && shareStream.getVideoTracks()[0];
     if (!track) return;
+    const atrack = shareStream.getAudioTracks()[0] || null;   // the PC's sound, if the sharer ticked "share audio"
+    let changed = false;
+
     if (p.videoTx) {
       p.videoTx.sender.replaceTrack(track).then(() => tuneSender(p.videoTx.sender, track)).catch(() => {});
-      return;
+    } else {
+      const enc = { maxBitrate: SHARE_MAX_BITRATE, maxFramerate: SHARE_MAX_FPS, scaleResolutionDownBy: shareScale(track) };
+      try {
+        p.videoTx = p.pc.addTransceiver(track, { direction: 'sendonly', streams: [shareOut], sendEncodings: [enc] });
+      } catch (_) {
+        p.videoTx = p.pc.addTransceiver(track, { direction: 'sendonly', streams: [shareOut] });
+      }
+      preferH264(p.videoTx);
+      tuneSender(p.videoTx.sender, track);
+      changed = true;
     }
-    const enc = { maxBitrate: SHARE_MAX_BITRATE, maxFramerate: SHARE_MAX_FPS, scaleResolutionDownBy: shareScale(track) };
+
+    // Screenshare sound: its own audio transceiver (never mixed into the mic)
+    if (atrack) {
+      if (p.shareAudioTx) {
+        p.shareAudioTx.sender.replaceTrack(atrack).then(() => tuneAudioSender(p.shareAudioTx.sender)).catch(() => {});
+      } else {
+        try {
+          p.shareAudioTx = p.pc.addTransceiver(atrack, { direction: 'sendonly', streams: [shareOut] });
+          tuneAudioSender(p.shareAudioTx.sender);
+          changed = true;
+        } catch (_) {}
+      }
+    } else if (p.shareAudioTx) {
+      p.shareAudioTx.sender.replaceTrack(null).catch(() => {});
+    }
+
+    if (changed && id) { p.reneg = true; tryReneg(id); }
+  }
+  async function tuneAudioSender(sender) {
     try {
-      p.videoTx = p.pc.addTransceiver(track, { direction: 'sendonly', streams: [shareStream], sendEncodings: [enc] });
-    } catch (_) {
-      p.videoTx = p.pc.addTransceiver(track, { direction: 'sendonly', streams: [shareStream] });
-    }
-    preferH264(p.videoTx);
-    tuneSender(p.videoTx.sender, track);
-    if (id) { p.reneg = true; tryReneg(id); }
+      const params = sender.getParameters();
+      if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+      params.encodings[0].maxBitrate = 128000;   // music/game sound needs more than the voice default
+      await sender.setParameters(params);
+    } catch (_) {}
   }
   // H.264 is hardware-encoded on most PCs, which keeps the sharer's CPU free and cuts encode lag.
   // Other codecs stay in the list, so it falls back automatically if the other side can't decode it.
@@ -795,25 +874,32 @@
   async function startShare() {
     if (!localStream || shareStream) return;
     const gdm = (c) => navigator.mediaDevices.getDisplayMedia(c);
+    const videoC = { frameRate: { ideal: SHARE_MAX_FPS, max: SHARE_MAX_FPS }, width: { ideal: SHARE_MAX_WIDTH, max: SHARE_MAX_WIDTH }, height: { ideal: SHARE_MAX_HEIGHT, max: SHARE_MAX_HEIGHT } };
+    // Sound is captured raw (no echo-cancel / noise-suppress / auto-gain, those would wreck music and game audio).
+    const audioC = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, restrictOwnAudio: true };
     let stream = null;
     try {
-      stream = await gdm({
-        video: { frameRate: { ideal: SHARE_MAX_FPS, max: SHARE_MAX_FPS }, width: { ideal: SHARE_MAX_WIDTH, max: SHARE_MAX_WIDTH }, height: { ideal: SHARE_MAX_HEIGHT, max: SHARE_MAX_HEIGHT } },
-        audio: false,
-        systemAudio: 'exclude',
-        suppressLocalAudioPlayback: true
-      });
+      stream = await gdm({ video: videoC, audio: audioC, systemAudio: 'include' });
     } catch (err) {
       if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) return;   // cancelled the picker
-      try { stream = await gdm({ video: true, audio: false, systemAudio: 'exclude' }); } catch (_) { return; }
+      try { stream = await gdm({ video: true, audio: true }); }
+      catch (err2) {
+        if (err2 && (err2.name === 'NotAllowedError' || err2.name === 'AbortError')) return;
+        try { stream = await gdm({ video: true }); } catch (_) { return; }
+      }
     }
     if (!localStream) { stream.getTracks().forEach(t => t.stop()); return; }   // left the call meanwhile
-    stream.getAudioTracks().forEach(t => { try { stream.removeTrack(t); } catch (_) {} t.stop(); });   // screenshare is video only
     try { stream.getVideoTracks()[0].contentHint = 'motion'; } catch (_) {}   // favour smooth 60fps over sharpness
+    const at = stream.getAudioTracks()[0];
+    if (at) { try { at.contentHint = 'music'; } catch (_) {} }
+    else {
+      notice.textContent = 'Sharing without sound. Tick "Also share system audio" in the share picker to include it.';
+      setTimeout(() => { if (notice.textContent.startsWith('Sharing without sound')) notice.textContent = ''; }, 8000);
+    }
     shareStream = stream;
     sharers.add('me');
     stream.getVideoTracks()[0].addEventListener('ended', () => stopShare(true));   // Chrome's own "Stop sharing" bar
-    send({ share: true });   // nothing is sent to anyone until they click my avatar to watch
+    send({ share: true, sid: shareOut.id });   // nothing is sent to anyone until they click my avatar to watch
     applySharingRing();
     updateShareUI();
   }
@@ -822,7 +908,10 @@
     const s = shareStream;
     shareStream = null;
     s.getTracks().forEach(t => t.stop());
-    peers.forEach(p => { if (p.videoTx) p.videoTx.sender.replaceTrack(null).catch(() => {}); });
+    peers.forEach(p => {
+      if (p.videoTx) p.videoTx.sender.replaceTrack(null).catch(() => {});
+      if (p.shareAudioTx) p.shareAudioTx.sender.replaceTrack(null).catch(() => {});
+    });
     sharers.delete('me');
     if (notify && channel) send({ share: false });
     applySharingRing();
@@ -835,6 +924,31 @@
     try { e.receiver.jitterBufferTarget = 40; } catch (_) {}   // small buffer = low latency (ms)
     p.video = new MediaStream([e.track]);   // video only, so a screenshare can never make sound
     if (watching === id) showScreen(id);
+  }
+  // The sharer's PC sound. Same trick as the voices: a silent <audio> element keeps the stream alive
+  // (needed by Chrome and by phones), and the real sound goes through a gain node = the Screenshare volume slider.
+  function onShareAudio(id, p, e, stream) {
+    if (!audioCtx) return;
+    if (!p.shareEl) {
+      p.shareEl = document.createElement('audio');
+      p.shareEl.autoplay = true;
+      p.shareEl.playsInline = true;
+      document.body.appendChild(p.shareEl);
+    }
+    p.shareEl.srcObject = stream;
+    p.shareEl.muted = true;
+    p.shareEl.play().catch(() => {});
+    try { e.receiver.playoutDelayHint = 0; } catch (_) {}
+    try { e.receiver.jitterBufferTarget = 80; } catch (_) {}
+    if (p.shareSrc) { try { p.shareSrc.disconnect(); } catch (_) {} }
+    p.shareSrc = audioCtx.createMediaStreamSource(stream);
+    if (!p.shareGain) {
+      p.shareGain = audioCtx.createGain();
+      p.shareGain.gain.value = deafened ? 0 : shareVol / 100;
+      p.shareGain.connect(audioCtx.destination);
+    }
+    p.shareSrc.connect(p.shareGain);
+    if (audioCtx.state === 'suspended') { audioCtx.resume().catch(() => {}); notice.textContent = 'Tap anywhere to turn on sound.'; }
   }
   function showScreen(id) {
     const p = peers.get(id);
@@ -863,6 +977,9 @@
     if (watching) return;
     watching = id;
     document.body.classList.add('watching');
+    sharePanel.classList.add('show');
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});   // the click that opened the screen unlocks sound on phones
+    peers.forEach((p) => { if (p.shareEl && p.shareEl.paused) p.shareEl.play().catch(() => {}); });
     screenWrap.classList.add('show');
     fitScreen();
     showScreen(id);               // already have video from an earlier watch? show it right away
@@ -904,6 +1021,7 @@
     setMini(false);
     if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
     document.body.classList.remove('watching');
+    sharePanel.classList.remove('show');
     screenWrap.classList.remove('show');
     screenVideo.srcObject = null;
     if (notify && channel) send({ watch: false, to: id });
@@ -943,7 +1061,7 @@
     shareBtn.setAttribute('aria-label', label);
     shareBtn.title = label;
   }
-  if (!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia)) shareBtn.style.display = 'none';   // phones can watch, not share
+  if (!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia)) shareBtn.style.display = 'none';   // phones can watch (and hear), not share
   shareBtn.onclick = () => {
     sfx.currentTime = 0;
     sfx.play().catch(() => {});
@@ -991,6 +1109,7 @@
       }).catch(() => {});
     }
     peers.forEach(p => {
+      if (p.shareEl && p.shareEl.paused) p.shareEl.play().catch(() => {});
       if (p.audio && p.audio.paused) {
         p.audio.play().then(() => {
           if (notice.textContent.startsWith('Tap anywhere')) notice.textContent = '';
