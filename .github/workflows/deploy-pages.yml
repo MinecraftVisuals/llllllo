@@ -29,8 +29,7 @@ jobs:
       - name: Collect site files
         run: |
           mkdir _site
-          cp call.html _site/index.html   # opens at the main site address
-          cp call.html _site/call.html    # also works at /call.html
+          cp index.html _site/
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
